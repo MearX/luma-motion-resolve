@@ -28,6 +28,11 @@ void writeSlot(const std::string &folder,int index,const Style &value){
         NSMutableDictionary *params=[NSMutableDictionary dictionary];
         for(auto &s:controls)if(s.section!=4)
             params[@(s.id)]=@(100.*number(@(100.*(value.k.*s.field)),s.min,s.max));
+        // Older releases require plump. Do not turn on their additive fill.
+        params[@"plump"]=@0;
+        // 1.4.2 requires a ratio for its linked neck control.
+        float ratio=value.k.spot>0 ? std::min(1.f,value.k.neckSpot/value.k.spot) : 0.f;
+        params[@"neckSpot"]=@(100.*ratio);
         NSDictionary *json=@{@"schema":@1,@"name":cleanName(value.name,index),@"steady":@(100.*number(@(value.steady*100.))),@"values":params};
         NSError *error=nil;
         NSData *data=[NSJSONSerialization dataWithJSONObject:json options:NSJSONWritingSortedKeys|NSJSONWritingPrettyPrinted error:&error];
@@ -61,8 +66,20 @@ Style StyleStore::read(int index)const{
             throw std::runtime_error("风格文件格式无效，当前参数未更改。");
         value.name=cleanName([doc[@"name"] UTF8String],index).UTF8String;
         value.steady=number(doc[@"steady"]);
-        for(auto &s:controls)if(s.section!=4)
-            value.k.*s.field=number(doc[@"values"][@(s.id)],s.min,s.max);
+        for(auto &s:controls)if(s.section!=4){
+            id raw=doc[@"values"][@(s.id)];
+            if(!raw && s.field==&Knobs::evenness)
+                value.k.evenness=doc[@"values"][@"plump"] ? number(doc[@"values"][@"plump"]) : 0.f;
+            else if(!raw && (s.field==&Knobs::deYellow||s.field==&Knobs::beard))
+                value.k.*s.field=0;
+            else if(!raw && s.field==&Knobs::neckSpot){
+                // Convert 1.4.2's ratio to independent intensity. 1.4.1 had neither key.
+                id ratio=doc[@"values"][@"neckSpot"];
+                value.k.neckSpot=ratio ? number(ratio)*number(doc[@"values"][@"spot"]) : 0.f;
+            }else if(!raw && (s.field==&Knobs::shine || s.field==&Knobs::feather || s.field==&Knobs::textureBoost || s.field==&Knobs::neckBlend))
+                value.k.*s.field=s.field==&Knobs::feather ? Options{}.k.feather : 0.f;
+            else value.k.*s.field=number(raw,s.min,s.max);
+        }
         value.saved=true;
         return value;
     }

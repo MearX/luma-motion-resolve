@@ -169,8 +169,17 @@ kernel void atlas(constant Layout& f[[buffer(0)]],texture2d<half,access::write> 
     float jaw=smoothstep(.24f,.53f,face.y);
     float nearCheek=smoothstep(.01f,.24f,-face.x*f.yaw)*(1.f-jaw);
     float margin=.047f+.092f*forehead+.066f*nearCheek+.002f*jaw;
-    float head=1-smoothstep(-.042f,margin,edge);
-    float tone=1-smoothstep(-.093f,margin+.053f+.057f*forehead-.03f*jaw,edge);
+    // Increase softness toward the inside. A wider fade must not push the
+    // whitening boundary down the neck, even at maximum intensity.
+    float feather=f.a.feather;
+    float head=1-smoothstep(-.029f-.078f*feather,margin-.023f*jaw,edge);
+    float tone=1-smoothstep(-.065f-.125f*feather,margin+.053f+.057f*forehead-.067f*jaw,edge);
+    // Only center the fade on a measured light-to-shadow transition.
+    // Cap its outer extent so softness cannot whiten the neck.
+    float2 chin=local((q-L[152])/s,ex);
+    float fit=f.chinTrust*(1.f-smoothstep(.12f,.39f,abs(chin.x)))*smoothstep(-.23f,-.14f,chin.y);
+    head=mix(head,1.f-smoothstep(-.018f-.036f*feather,.027f,edge),fit);
+    tone=mix(tone,1.f-smoothstep(-.032f-.062f*feather,.030f,edge),fit);
     float ed=min(sdf(q,L,lids,16),sdf(q,L,lids+16,16))/s;
     float bd=min(sdf(q,L,brows,10),sdf(q,L,brows+10,10))/s;
     float md=sdf(q,L,lips,20)/s;
@@ -182,7 +191,7 @@ kernel void atlas(constant Layout& f[[buffer(0)]],texture2d<half,access::write> 
     float rise=-above.y+.030f*smoothstep(.08f,.35f,abs(above.x));
     float front=smoothstep(.004f,.073f,rise)*(1.f-smoothstep(.70f,1.22f,rise/tall));
     front*=(1.f-smoothstep(.235f,.405f,abs(above.x)))*smoothstep(.012f,.054f,bd);
-    float cheek=0,fold=0,nostril=0,valley=0;
+    float cheek=0,fold=0,valley=0;
     for(int j=0;j<2;j++){
         float2 eye=L[j?374:145];float side=j?1.f:-1.f;
         float2 v=local((q-eye)/s,ex);
@@ -210,17 +219,16 @@ kernel void atlas(constant Layout& f[[buffer(0)]],texture2d<half,access::write> 
         float2 wing=local((q-a)/s,ex)*float2(side,1);
         float bridge=bell(wing-float2(.074f,-.012f),float2(.107,.102));
         valley+=gate*max(bridge,exp(-broad/sq((.089f+.049f*lateral)*s)));
-        nostril+=bell(wing-float2(-.038f,.026f),float2(.041,.026));
     }
-    float skin=head*smoothstep(-.004f,.041f,ed)*smoothstep(-.005f,.039f,bd)*smoothstep(-.003f,.034f,md)*(1.f-.82f*saturate(nostril));
+    float skin=head*smoothstep(-.004f,.041f,ed)*smoothstep(-.005f,.039f,bd)*smoothstep(-.003f,.034f,md);
     // Illumination passes across eyebrow and socket boundaries. Texture work
     // uses the much tighter skin mask above, preserving lashes and eyebrow hair.
     tone*=(.67f+.33f*smoothstep(-.017f,.071f,ed))*(.78f+.22f*smoothstep(-.013f,.066f,bd));
-    tone*=(.14f+.86f*smoothstep(-.013f,.036f,md))*(1-.25f*saturate(nostril));
+    tone*=(.14f+.86f*smoothstep(-.013f,.036f,md));
     float lip=(1-smoothstep(-.011f,.006f,md))*smoothstep(-.001f,.009f,sdf(q,L,inner,20)/s);
     map.write(half4(half2(q-p),half(skin),half(tone)),id);
     masks.write(half4(half(front),half(cheek),half(fold),half(lip)),id);
-    zones.write(half4(half(1-smoothstep(-.006f,.006f,ed)),half(1-smoothstep(-.004f,.008f,bd)),half(saturate(valley)),half(head*smoothstep(-.004f,.037f,md)*smoothstep(.002f,.044f,ed)*(1.f-.95f*saturate(nostril)))),id);
+    zones.write(half4(half(1-smoothstep(-.006f,.006f,ed)),half(1-smoothstep(-.004f,.008f,bd)),half(saturate(valley)),half(head*smoothstep(-.004f,.037f,md)*smoothstep(.002f,.044f,ed))),id);
 }
 constexpr sampler linearMip(coord::normalized, address::clamp_to_edge,filter::linear,mip_filter::linear);
 float3 blur(texture2d<half> tile,float2 p,float radius){
@@ -234,13 +242,56 @@ float3 blur(texture2d<half> tile,float2 p,float radius){
 // Equalize color in a brightness-normalized space. A face-relative
 // cheek reference is used only when the sampled patch is plausible skin.
 float3 pigment(float3 rgb){return (rgb-Y(rgb))/max(.12f,.22f+Y(rgb));}
-float4 complexion(texture2d<half> img,float2 uv,float lod){
-    float3 c=float3(img.sample(linearMip,uv,level(lod)).rgb);
-    float y=Y(c);
-    float warm=(c.r-c.b)/max(y,.15f);
-    float w=smoothstep(.15f,.39f,y)*(1.f-smoothstep(.77f,.96f,y))
-           *smoothstep(-.035f,.09f,warm)*(1.f-smoothstep(.65f,1.05f,warm));
+// The landmark crop supplies a pose-aware, temporally stabilized cheek sample.
+float4 complexion(constant Layout& f,int side){
+    constant float* v=f.cheekTone[side];
+    float3 c=float3(v[0],v[1],v[2]);
+    float room=side?f.cheekR:f.cheekL;
+    float w=v[3]*smoothstep(.065f,.26f,room);
     return float4(pigment(c)*w,w);
+}
+
+// A band-limited signed change leaves flat light unchanged. Taper both
+// polarities equally near strong contours, rather than brightening a zone.
+float evenLight(float middle,float nearMean,float broad,float edge){
+    float diff=.70f*(nearMean-middle)+.48f*(broad-nearMean);
+    float guard=(1.f-smoothstep(.038f,.138f,edge))*
+                (1.f-smoothstep(.049f,.135f,abs(broad-middle)));
+    return .86f*guard*diff*rsqrt(1.f+sq(diff/.044f));
+}
+// Reduce the yellow component with a zero-luma vector in the plugin's
+// working space. Fall off on neutral, red, clipped and very dark pixels.
+float3 reduceYellow(float3 base){
+    float y=Y(base);
+    float excess=max(0.f,base.g-base.b-.16f*max(0.f,base.r-base.g)-.009f);
+    float gate=smoothstep(.008f,.069f,excess)*smoothstep(.11f,.32f,y)*
+               (1.f-smoothstep(.73f,.96f,y))*smoothstep(-.042f,.015f,base.r-base.g);
+    float3 axis=float3(-.08f,-.09f,1.f);
+    return gate*min(.065f,.56f*excess)*(axis-Y(axis));
+}
+// Hue only. Compare the lower face to the cheeks, keep hair texture and
+// stop at strongly saturated colors or genuinely deep beard shadows.
+float3 beardTint(float3 base,float4 cheeks){
+    float y=Y(base);
+    float3 ref=cheeks.rgb/max(.001f,cheeks.w);
+    float3 delta=ref-pigment(base);
+    float cool=.72f*(delta.r-delta.b)+.28f*(delta.r-delta.g);
+    float mask=smoothstep(.013f,.089f,cool)*smoothstep(.12f,.68f,cheeks.w)
+        *smoothstep(.105f,.30f,y)*(1.f-smoothstep(.72f,.91f,y))
+        *(1.f-smoothstep(.15f,.33f,abs(base.r-base.b)));
+    float3 tint=(delta-Y(delta))*(.22f+y);
+    return .80f*mask*tint*rsqrt(1.f+dot(tint,tint)/sq(.063f));
+}
+float beardRegion(float2 point,constant Layout& f){
+    constant P* L=f.landmarks;
+    float2 mouth=.5f*(L[61]+L[291]);
+    float2 uv=local((point-mouth)/f.span,f.across);
+    float top=dot(L[2]-mouth,rot(f.across))/f.span;
+    float bottom=dot(L[152]-mouth,rot(f.across))/f.span;
+    float gate=smoothstep(top+.006f,top+.068f,uv.y)
+        *(1.f-smoothstep(bottom-.058f,bottom+.008f,uv.y));
+    float width=.20f+.115f*smoothstep(-.04f,.15f,uv.y);
+    return gate*(1.f-smoothstep(width-.075f,width+.05f,abs(uv.x)));
 }
 // A horizontal line is bounded above and below. Reject one-sided transitions
 // (fringe, shadows) and vertical edges, following head roll at both scales.
@@ -276,6 +327,239 @@ float blushMask(float2 p,constant Layout& f){
     }
     return saturate(result);
 }
+// Follow the visible jaw on each side, including the transition into the
+// beard shadow. The chin alone moves sideways when the subject turns.
+float2 neckWeights(float2 p,constant Layout& f,float3 mid,float3 base,float alpha,
+                 texture2d<half> img,float2 coord,float2 size,float r,bool blend){
+    constant P* L=f.landmarks;
+    float2 uv=local((p-L[152])/f.span,f.across);
+    float2 cheek=local(((L[234]+L[454])*.5f-L[152])/f.span,f.across);
+    float side=abs(uv.x-.90f*cheek.x);
+    float gate=(1.f-smoothstep(.30f,.445f,side+.23f*max(0.f,uv.y)))
+        *(1.f-smoothstep(.16f,.30f,uv.y))
+        *(1.f-smoothstep(.43f,.92f,max(f.turn,f.pitch)));
+    // A smooth color transition can reach farther down the neck than
+    // spot repair. Taper the sides near the collar and on head rolls.
+    float tone=0.f;
+    if(blend){
+        float width=side+.17f*max(0.f,uv.y)+.11f*abs(f.across.y);
+        tone=(1.f-smoothstep(.245f,.390f,width))*(1.f-smoothstep(.215f,.365f,uv.y))
+            *(1.f-smoothstep(.36f,.84f,max(f.turn,f.pitch)));
+    }
+    if(max(tone,gate)<.001f)return 0.f;
+    // Lower contour of the convex face hull, measured in face widths.
+    float jaw=-1.f;
+    for(int i=0;i<f.count;i++){
+        float2 a=f.hull[i],t=f.hull[(i+1)%f.count]-a;
+        float2 n=-rot(t)*rsqrt(max(1e-5f,dot(t,t)));
+        if(dot(n,rot(f.across))>.28f)jaw=max(jaw,dot(p-a,n)/f.span);
+    }
+    gate*=smoothstep(-.078f,-.008f,jaw)*(1.f-smoothstep(.18f,.32f,jaw));
+    tone*=smoothstep(-.072f,-.003f,jaw)*(1.f-smoothstep(.22f,.37f,jaw));
+    if(max(tone,gate)<.001f)return 0.f;
+    float2 stepUp=rot(f.across)*min(.088f,max(0.f,jaw-.022f))*f.span/size;
+    float lod=max(0.f,log2(2.65f*r));
+    float3 nearJaw=float3(img.sample(linearMip,coord-stepUp,level(lod)).rgb);
+    float3 around=float3(img.sample(linearMip,coord,level(lod)).rgb);
+    float hueHere=(around.r-around.g)/max(.048f,around.r-around.b);
+    float hueJaw=(nearJaw.r-nearJaw.g)/max(.048f,nearJaw.r-nearJaw.b);
+    // A yellow shift below the jaw often indicates a tan/olive collar.
+    gate*=1.f-smoothstep(.035f,.13f,hueJaw-hueHere)*smoothstep(.041f,.14f,jaw);
+    gate*=smoothstep(.29f,.51f,hueHere);
+    float3 c=mix(base,mid,.34f);
+    float l=Y(c),rb=(c.r-c.b)/max(.16f,l);
+    float rg=(c.r-c.g)/max(.045f,c.r-c.b);
+    float color=smoothstep(.046f,.155f,rb)*(1.f-smoothstep(.78f,1.13f,rb))
+        *smoothstep(.14f,.38f,rg)*(1.f-smoothstep(.84f,1.18f,rg));
+    // Use broad, continuous chroma confidence for grading. The local
+    // yellow shift test for individual spots can leave holes in flat skin.
+    if(tone>0.f){
+        float3 low=mix(around,base,.5f);
+        float y=Y(low);
+        float rgN=(low.r-low.g)/max(.18f,y);
+        float rbN=(low.r-low.b)/max(.18f,y);
+        float safe=smoothstep(.022f,.087f,rgN)*smoothstep(.039f,.127f,rbN)
+            *(1.f-smoothstep(.81f,1.15f,rbN))*smoothstep(.27f,.49f,hueHere)
+            *smoothstep(.09f,.26f,y)*(1.f-smoothstep(.76f,.94f,y));
+        float edge=1.f-smoothstep(.034f,.114f,abs(Y(mid)-y));
+        float hueFine=(mid.r-mid.g)/max(.045f,mid.r-mid.b);
+        safe*=mix(1.f,smoothstep(.235f,.445f,hueFine),smoothstep(.05f,.14f,jaw));
+        tone*=safe*edge*smoothstep(.4f,.95f,alpha);
+    }
+    float repair=gate*color*smoothstep(.075f,.22f,l)*(1.f-smoothstep(.79f,.94f,l))
+        *smoothstep(.4f,.95f,alpha)*(1.f-smoothstep(.058f,.154f,abs(Y(base-mid))));
+    return float2(repair,tone);
+}
+
+// Compare broad chroma only. Carry a fraction of the requested face lift
+// across the jaw, leaving the original luminance gradient and grain intact.
+float3 blendNeckTone(float3 localColor,float4 ref,float faceMatte,float whitening){
+    float y=Y(localColor);
+    float confidence=smoothstep(.08f,.45f,ref.w);
+    float3 diff=(ref.rgb/max(.001f,ref.w)-pigment(localColor))*(.22f+y);
+    float3 chroma=diff*rsqrt(1.f+dot(diff,diff)/sq(.064f));
+    float lift=.108f*whitening*saturate(4.f*y*(1.f-y))*smoothstep(.12f,.52f,y);
+    return confidence*(1.f-saturate(faceMatte))*(.67f*chroma+.79f*lift*float3(.977f,1.f,1.036f));
+}
+float3 neckTone(constant Layout& f,float2 point,float3 base,float matte){
+    constant P* L=f.landmarks;
+    float4 left=complexion(f,0),right=complexion(f,1);
+    float u=dot(point-.5f*(L[234]+L[454]),f.across)/f.span;
+    float4 ref=mix(left,right,.22f+.56f*smoothstep(-.26f,.26f,u));
+    return blendNeckTone(base,ref,matte,f.a.milk);
+}
+
+// Symmetric samples cancel a linear lighting gradient. Prefer directions
+// running along a shadow edge and ignore pairs crossing clothes or hair.
+float4 neckRepair(texture2d<half> img,float2 coord,float2 size,float r,
+                  float3 c,float3 fine,float3 mid,float amount){
+    float3 sum=0.f;
+    float weights=0.f;
+    float2 gradient=0.f;
+    float variation=0.f,scatter=0.f;
+    for(int j=0;j<8;j++){
+        float angle=float(j)*.39269908f;
+        float2 dir=float2(cos(angle),sin(angle));
+        for(int scale=0;scale<2;scale++){
+            float2 step=dir*((scale==0?2.30f:4.55f)*r)/size;
+            float lod=max(0.f,log2((scale==0?.93f:1.52f)*r));
+            float3 a=float3(img.sample(linearMip,coord+step,level(lod)).rgb);
+            float3 b=float3(img.sample(linearMip,coord-step,level(lod)).rgb);
+            float3 mean=.5f*(a+b);
+            float spread=abs(Y(a-b));
+            if(scale==0){
+                gradient+=dir*Y(a-b);
+                variation+=spread;
+                scatter+=abs(Y(mean-mid))+.8f*abs((mean.r-mean.g)-(mid.r-mid.g));
+            }
+            float color=length((a-b)-Y(a-b));
+            float wt=1.f/(1.f+sq(spread/.054f)+sq(color/.052f));
+            wt*=1.f-smoothstep(.072f,.163f,abs(Y(mean-mid)));
+            wt*=1.f-smoothstep(.063f,.147f,length((mean-mid)-Y(mean-mid)));
+            sum+=mean*wt;weights+=wt;
+        }
+    }
+    float3 ref=sum/max(.0001f,weights);
+    float3 diff=ref-fine;
+    float red=diff.g-diff.r;
+    float signal=max(abs(Y(diff)),1.55f*max(0.f,red));
+    float support=smoothstep(.75f,3.8f,weights);
+    // Strong, coherent gradients mark a real jaw boundary or collar. A
+    // compact blemish has opposite slopes and lower directional agreement.
+    float edge=smoothstep(.031f,.095f,variation*.125f)
+        *smoothstep(.52f,.78f,length(gradient)/max(.001f,variation));
+    // A raised mark can light up one side and darken the other. At high
+    // settings estimate the underlying tone from farther out, where neither
+    // slope dominates the samples. Keep the narrow estimate at hard edges.
+    float extra=smoothstep(.70f,1.f,amount);
+    if(extra>0.f){
+        float3 outer=0.f;
+        float mass=0.f;
+        float lod=max(0.f,log2(2.35f*r));
+        for(int j=0;j<8;j++){
+            float angle=(float(j)+.5f)*.39269908f;
+            float2 step=float2(cos(angle),sin(angle))*(5.8f*r)/size;
+            float3 a=float3(img.sample(linearMip,coord+step,level(lod)).rgb);
+            float3 b=float3(img.sample(linearMip,coord-step,level(lod)).rgb);
+            float3 pair=.5f*(a+b);
+            float3 delta=a-b;
+            float wt=1.f/(1.f+sq(Y(delta)/.104f)+sq(length(delta-Y(delta))/.046f));
+            wt*=1.f-smoothstep(.045f,.11f,abs(Y(pair-ref)));
+            wt*=1.f-smoothstep(.032f,.085f,length((pair-ref)-Y(pair-ref)));
+            wt*=1.f-smoothstep(.24f,.40f,max(a.r-a.g,b.r-b.g));
+            outer+=wt*pair;
+            mass+=wt;
+        }
+        float blend=extra*smoothstep(.4f,2.8f,mass)*(1.f-edge);
+        ref=mix(ref,outer/max(.001f,mass),.86f*blend);
+        diff=ref-fine;
+        red=diff.g-diff.r;
+        signal=max(abs(Y(diff)),1.55f*max(0.f,red));
+        // Do not treat the small slopes of a spot as a continuous jawline.
+        edge*=mix(1.f,smoothstep(.070f,.147f,variation*.125f),extra);
+    }
+    float threshold=mix(.006f,.0015f,amount)*(1.f-.91f*extra);
+    float score=saturate(1.f-threshold/max(threshold,signal))*support*(1.f-.98f*edge);
+    // Reconstruct only fine luminance, without carrying the red component
+    // or the broad relief of a raised blemish back into the result.
+    float micro=Y(c-fine);
+    // Nearby symmetrical pairs also identify the low-contrast center of a
+    // mark. Suppress texture recovery across its footprint, not just its rim.
+    float patch=smoothstep(.008f,.028f,scatter*.125f);
+    float clean=(1.f-smoothstep(.008f,.042f,signal))*(1.f-.95f*patch);
+    float limit=mix(.0025f,.014f,clean);
+    float detail=micro*rsqrt(1.f+sq(micro/limit));
+    // Preserve more of the source in quiet, unblemished patches. Keep
+    // the pore band out of the repair if it contains broad red variation.
+    float band=Y(fine-mid);
+    float natural=(1.f-smoothstep(.005f,.024f,abs(band)))
+        *(1.f-smoothstep(.004f,.019f,abs(red)));
+    float3 correction=ref-c+detail*mix(.20f,1.12f,clean)
+        +.42f*band*natural*clean;
+    score*=mix(1.f,.24f,sq(clean)*natural);
+    return float4(clamp(correction,-.115f,.135f)*score,patch);
+}
+
+// Two spatial frequency bands from the source. No generated noise or
+// frame-dependent seed. Limit the gain at edges, creases and healing sites.
+float skinDetail(float3 high,float3 band,float symmetry,float coarseDiff,
+                 float skin,float neck,float repair,float spot,float crease){
+    float micro=Y(high),pores=Y(band);
+    float textureMask=max(skin,neck);
+    float edges=(1.f-smoothstep(.024f,.091f,symmetry))
+        *(1.f-smoothstep(.018f,.069f,abs(coarseDiff)));
+    float keep=(1.f-smoothstep(.010f,.041f,abs(micro)))
+        *(1.f-smoothstep(.012f,.048f,abs(pores)));
+    keep*=1.f-smoothstep(.003f,.027f,length(band-pores));
+    keep*=1.f-smoothstep(.002f,.022f,repair);
+    keep*=1.f-smoothstep(.006f,.024f,band.r-band.g);
+    keep*=1.f-saturate(max(spot,crease));
+    float detail=1.55f*micro+1.05f*pores;
+    detail*=rsqrt(1.f+sq(detail/.024f));
+    return detail*textureMask*edges*keep;
+}
+
+// Estimate diffuse skin from a soft ring around the highlight. Reject dark
+// features and clipped samples. Apply only the low-frequency correction so
+// pore texture remains in the source. All radii are relative to face width.
+float3 shineCorrection(texture2d<half> img,float2 uv,float2 size,float r,
+                       float3 fine,float3 mid,float3 base,float mask){
+    float3 center=mix(fine,mid,.73f);
+    float y=Y(center);
+    if(mask<.001f||y<.34f)return 0.f;
+    float lod=max(0.f,log2(2.4f*r));
+    float3 sum=0.f;
+    float weights=0.f;
+    for(int j=0;j<8;j++){
+        float2 offset=float2(cos(float(j)*.78539816f),sin(float(j)*.78539816f));
+        float3 c=float3(img.sample(linearMip,uv+offset*(7.2f*r)/size,level(lod)).rgb);
+        float l=Y(c),warm=(c.r-c.b)/max(.16f,l);
+        float w=smoothstep(.09f,.28f,l)*(1.f-smoothstep(.84f,1.01f,l))
+            *smoothstep(.012f,.11f,warm)*(1.f-smoothstep(.67f,1.04f,warm))
+            *smoothstep(-.025f,.039f,c.r-c.g)*(1.f-smoothstep(.21f,.43f,abs(y-l)));
+        sum+=c*w;weights+=w;
+    }
+    float3 ref=sum/max(.001f,weights);
+    float rise=y-Y(ref);
+    float pale=(ref.r-ref.b)/max(.15f,Y(ref))-(center.r-center.b)/max(.15f,y);
+    float gloss=smoothstep(.018f,.109f,pale);
+    float peak=smoothstep(.004f,.053f,y-Y(base));
+    float confidence=smoothstep(1.2f,4.6f,weights)*smoothstep(.34f,.69f,y)
+        *smoothstep(.018f,.105f,rise)*mix(.16f*peak,1.f,gloss);
+    float drop=min(.155f,.79f*max(0.f,rise-.012f));
+    float3 tint=clamp((ref-Y(ref))-(center-y),-.047f,.047f);
+    return mask*confidence*(-drop+.61f*gloss*tint);
+}
+// Landmarks locate the nose, not the dark openings. Use the original
+// luminance relative to surrounding skin so a misplaced wing landmark
+// cannot punch a second pair of holes in the philtrum.
+float nostrilGuard(float2 uv,float lum,float fine,float surrounding){
+    float region=(1.f-smoothstep(.105f,.168f,abs(uv.x)))*
+                 (1.f-smoothstep(.054f,.107f,abs(uv.y+.022f)));
+    float y=mix(lum,fine,.4f);
+    float drop=surrounding-y;
+    return region*smoothstep(.044f,.16f,drop)*smoothstep(.21f,.55f,drop/max(.12f,surrounding));
+}
 kernel void develop(device const float4* source[[buffer(0)]],device float4* dest[[buffer(1)]],constant Layout& f[[buffer(2)]],
  texture2d<half> tile[[texture(0)]], texture2d<half> field[[texture(1)]],
  texture2d<half> masks[[texture(2)]], texture2d<half> zones[[texture(3)]],uint2 id[[thread_position_in_grid]]){
@@ -294,7 +578,13 @@ kernel void develop(device const float4* source[[buffer(0)]],device float4* dest
         return;
     }
     bool moved=dot(delta,delta)>.00001f;
-    if(!moved && max(map.w,map.z)<.0001f) return;
+    bool neckPreview=f.view==13||f.view==14;
+    bool blendEnabled=a.neckBlend>0.f && (f.view<=1||f.view==14||f.view==16);
+    bool neckEnabled=((a.neckSpot>0.f || a.textureBoost>0.f) && f.view<=1)||f.view==11||neckPreview||blendEnabled;
+    float2 point=float2(pos)+delta;
+    bool neckCandidate=neckEnabled && distance(point,f.landmarks[152])<.68f*f.span;
+    bool outside=!moved && max(map.w,map.z)<.0001f;
+    if(!neckCandidate && (outside||neckPreview)) return;
     float4 pix=moved?read4(source,float2(pos)+delta,f.w,f.h,f.srcPitch):source[si];
     float2 coord=xy+delta/size;
     float3 c=pix.rgb;
@@ -312,7 +602,14 @@ kernel void develop(device const float4* source[[buffer(0)]],device float4* dest
     float skin=map.z*smoothstep(.065f,.245f,l)*(1.f-smoothstep(.88f,1.09f,l))*
         smoothstep(-.22f,.062f,warmth)*(1.f-smoothstep(.68f,1.18f,warmth))*
         (1.f-smoothstep(.115f,.265f,contrast))*smoothstep(.35f,.95f,pix.a);
+    float2 weights=neckCandidate ? neckWeights(point,f,mid,base,pix.a,tile,coord,size,r,blendEnabled) : float2(0.f);
+    float neck=weights.x;
+    if((outside||neckPreview) && max(neck,weights.y)<.0001f)return;
     float coarse=Y(base);
+    float2 noseUV=local((point-f.landmarks[2])/f.span,f.across);
+    float nostril=nostrilGuard(noseUV,lum,l,coarse);
+    skin*=1.f-nostril;
+    float allow=1.f;
     float toneWarm=(base.r-base.b)/max(.17f,coarse);
     float tint=smoothstep(-.31f,.052f,toneWarm)*(1.f-smoothstep(.80f,1.46f,toneWarm));
     float matte=map.w*mix(.33f,1.f,tint)*smoothstep(.038f,.255f,coarse)*smoothstep(.022f,.213f,lum)
@@ -321,10 +618,32 @@ kernel void develop(device const float4* source[[buffer(0)]],device float4* dest
        *smoothstep(-.06f,.048f,mid.r-mid.g);
     float outer=1.f-smoothstep(.09f,.72f,map.z);
     matte*=mix(1.f,.09f+.91f*skinHue,outer*(1.f-.8f*max(features.x,features.y)));
+    // Suppress whitening on dark fringe edges and the jaw shadow.
+    float2 headUV=local((point-f.center)/f.span,f.across);
+    float border=max(smoothstep(.30f,.56f,headUV.y),smoothstep(.20f,.45f,-headUV.y));
+    matte*=mix(1.f,smoothstep(.085f,.32f,l)*(.24f+.76f*skinHue),border*outer);
+    matte*=(1.f-.86f*features.x-.12f*features.y)*(1.f-nostril);
+    float hairline=smoothstep(.21f,.39f,-headUV.y);
+    float skinLight=smoothstep(.095f,.36f,l)*smoothstep(-.025f,.090f,warmth);
+    matte*=mix(1.f,skinLight,hairline);
+    skin*=mix(1.f,skinLight,hairline);
+    // Dark bangs can cross the forehead below the nominal hairline.
+    // Compare locally to the two cheeks rather than using a fixed skin level.
+    float2 brow=.25f*(f.landmarks[105]+f.landmarks[334]+f.landmarks[107]+f.landmarks[336]);
+    float aboveBrow=dot(brow-point,rot(f.across))/f.span;
+    if(aboveBrow>-.038f){
+        float2 origin=float2(f.ox,f.oy)-.5f;
+        float lod=max(0.f,log2(3.8f*r));
+        float ya=Y(float3(tile.sample(linearMip,(f.landmarks[50]-origin)/size,level(lod)).rgb));
+        float yb=Y(float3(tile.sample(linearMip,(f.landmarks[280]-origin)/size,level(lod)).rgb));
+        float ratio=min(l,lum)/max(.16f,.5f*(ya+yb));
+        float strand=(1.f-smoothstep(.32f,.69f,ratio))*smoothstep(-.038f,.028f,aboveBrow);
+        allow*=1.f-strand;
+    }
     float illumination=features.z;
     // Keep the shadow eligible even when its chroma is deeper than the cheeks.
     float reliefMask=features.w*smoothstep(.044f,.185f,lum)*smoothstep(.22f,.92f,pix.a);
-    reliefMask*=1.f-smoothstep(.09f,.20f,Y(mid)-lum);
+    reliefMask*=(1.f-smoothstep(.09f,.20f,Y(mid)-lum))*(1.f-nostril);
     float front=regions.x;
     if(front>.0001f && (a.forehead>0.f||f.view==6)){
         // Reject strands crossing the forehead by looking along the brow axis.
@@ -341,8 +660,86 @@ kernel void develop(device const float4* source[[buffer(0)]],device float4* dest
         cheeks=blushMask(float2(pos)+delta,f)*skin*smoothstep(.10f,.37f,l)*(1.f-smoothstep(.71f,.96f,l));
     float lipMask=regions.w*smoothstep(.052f,.20f,l)*(1.f-smoothstep(.58f,.86f,l))
                  *smoothstep(.2f,.96f,pix.a)*(1.f-smoothstep(.065f,.175f,abs(lum-l)));
+    float occluder=1-smoothstep(.11f,.24f,Y(mid)-lum);
+    skin*=occluder;
+    neck*=occluder*(1.f-smoothstep(.085f,.19f,contrast));
+    float neckCoverage=0.f;
+    float3 toneDelta=0.f;
+    if(weights.y>.0001f){
+        float edge=(1.f-smoothstep(.046f,.135f,contrast))*occluder;
+        neckCoverage=weights.y*edge*a.neckBlend;
+        toneDelta=neckTone(f,point,base,matte)*(neckCoverage*a.amount);
+    }
+    if(f.view==14){
+        float shown=saturate(9.f*length(toneDelta));
+        dest[di]=float4(mix(source[si].rgb,float3(.03,.92,.75),.66f*shown),source[si].a);
+        return;
+    }
+    float3 yellowDelta=0.f,beardDelta=0.f;
+    float flatDelta=0.f;
+    float cleanSkin=skin*(1.f-smoothstep(.028f,.094f,contrast));
+    // Keep the new broad corrections away from eyelids, brows, nostrils
+    // and the face perimeter. Do not build a tight feature-specific mask.
+    float eyeHeight=abs(dot(point-.5f*(f.landmarks[33]+f.landmarks[263]),rot(f.across))/f.span);
+    float broadSkin=cleanSkin*smoothstep(.32f,.89f,map.z)*(.13f+.87f*smoothstep(.065f,.173f,eyeHeight));
+    broadSkin*=1.f-.65f*smoothstep(.34f,.49f,abs(headUV.x));
+    if(a.deYellow>0.f && (f.view<=1||f.view==16)){
+        float coverage=broadSkin+(1.f-broadSkin)*neckCoverage;
+        yellowDelta=reduceYellow(base)*(a.amount*a.deYellow*coverage);
+    }
+    if(a.beard>0.f && cleanSkin>0.f && (f.view<=1||f.view==17)){
+        float zone=beardRegion(point,f)*(1.f-smoothstep(.018f,.086f,abs(coarse-l)));
+        if(zone>0.f)beardDelta=beardTint(base,complexion(f,0)+complexion(f,1))*
+            (zone*cleanSkin*a.amount*a.beard);
+    }
+    float3 ambient=0.f;
+    if(f.view<=1||f.view==15)ambient=blur(tile,coord,r*6.8f);
+    if(a.evenness>0.f && cleanSkin>0.f && (f.view<=1||f.view==15)){
+        float2 offset=r*2.5f/size;
+        float lod=log2(max(1.f,1.6f*r));
+        float gx=Y(float3(tile.sample(linearMip,coord+float2(offset.x,0),level(lod)).rgb)
+                 -float3(tile.sample(linearMip,coord-float2(offset.x,0),level(lod)).rgb));
+        float gy=Y(float3(tile.sample(linearMip,coord+float2(0,offset.y),level(lod)).rgb)
+                 -float3(tile.sample(linearMip,coord-float2(0,offset.y),level(lod)).rgb));
+        float edge=max(.78f*length(float2(gx,gy)),1.44f*abs(Y(mid)-Y(ambient)));
+        edge=max(edge,2.1f*abs(l-coarse));
+        float nose=bell(noseUV-float2(0,-.115f),float2(.113f,.180f));
+        float guard=(1.f-.86f*nose)*smoothstep(.16f,.40f,l)*(1.f-smoothstep(.71f,.93f,l));
+        flatDelta=evenLight(Y(mid),coarse,Y(ambient),edge)*
+            (guard*broadSkin*a.evenness*a.amount);
+    }
+    if(f.view>=15){
+        float3 ink=(f.view==15 && flatDelta<0.f)?float3(1,.43,.075):float3(.03,.92,.75);
+        float m=f.view==15?abs(flatDelta)*65.f:length(f.view==16?yellowDelta:beardDelta)*34.f;
+        dest[di]=float4(mix(c,ink,.73f*saturate(m)*allow),pix.a);
+        return;
+    }
+    float3 neckDelta=0.f;
+    float neckPatch=0.f;
+    if(neck>.0001f && a.neckSpot>0.f && f.view!=11){
+        float4 fix=neckRepair(tile,coord,size,r,c,fine,mid,a.neckSpot);
+        neckDelta=fix.rgb*(neck*a.neckSpot*a.amount);
+        neckPatch=fix.a*neck*a.neckSpot;
+    }
+    float3 specular=0.f;
+    if((a.shine>0.f && f.view<=1)||f.view==12){
+        float protect=1.f-smoothstep(.046f,.134f,contrast);
+        float safe=map.z*(1.f-nostril)*protect*smoothstep(.3f,.93f,pix.a)
+            *(1.f-smoothstep(.045f,.139f,abs(Y(fine)-coarse)));
+        // Focus shine correction on cheeks, forehead and nose.
+        float2 eyeMid=.5f*(f.landmarks[33]+f.landmarks[263]);
+        float2 eyes=local((point-eyeMid)/f.span,f.across);
+        float eyeBand=1.f-smoothstep(.067f,.17f,abs(eyes.y));
+        float belowNose=dot(point-f.landmarks[2],rot(f.across))/f.span;
+        safe*=(1.f-.91f*eyeBand)*(1.f-.82f*smoothstep(.0f,.14f,belowNose));
+        specular=shineCorrection(tile,coord,size,r,fine,mid,base,safe);
+    }
     if(f.view>=2){
-        float m=f.view==9?regions.z*reliefMask:f.view==8?lipMask:f.view==7?cheeks:f.view==6?skin*front:f.view==4?matte:f.view==5?illumination*reliefMask:skin*(1-smoothstep(.11f,.24f,Y(mid)-lum));
+        float m=f.view==9?regions.z*reliefMask:f.view==8?lipMask:f.view==7?cheeks:f.view==6?skin*front:f.view==4?matte:f.view==5?illumination*reliefMask:skin;
+        if(f.view==11)m=max(skin,neck);
+        if(f.view==13)m=saturate(16.f*length(neckDelta));
+        if(f.view==12)m=saturate(-Y(specular)*11.f);
+        m*=allow;
         dest[di]=float4(mix(source[si].rgb,float3(.03,.92,.75),.66f*m),source[si].a);
         return;
     }
@@ -364,12 +761,21 @@ kernel void develop(device const float4* source[[buffer(0)]],device float4* dest
     float3 y2=float3(tile.sample(linearMip,coord-float2(0,probe.y),level(detailLevel)).rgb);
     float symmetry=max(abs(Y(x1-x2)),abs(Y(y1-y2)));
     isolated*=1-smoothstep(.055f,.16f,symmetry);
-    float occluder=1-smoothstep(.11f,.24f,Y(mid)-lum);
-    skin*=occluder;
-    out=mix(out,mid+high*.22f,saturate(a.spot*score*isolated*1.26f));
+    // Let a slightly larger isolated blemish use its surrounding skin.
+    // Require support on both axes to avoid erasing long lines or collars.
+    float3 ring=.25f*(x1+x2+y1+y2);
+    float d=min(Y(.5f*(x1+x2)-fine),Y(.5f*(y1+y2)-fine));
+    float red=(fine.r-fine.g)-(ring.r-ring.g);
+    float wide=smoothstep(.014f,.074f,max(d,1.16f*red))
+        *(1.f-smoothstep(.043f,.11f,abs(Y(base-ring))));
+    score=max(score,.88f*wide);
+    float3 repair=mix(mid,ring,.52f*wide)+high*.22f;
+    float structure=1.f-smoothstep(.034f,.116f,max(0.f,Y(base)-Y(mid)));
+    float hairGuard=mix(1.f,structure*smoothstep(.17f,.42f,l),smoothstep(.24f,.42f,-headUV.y));
+    float heal=saturate(a.spot*score*isolated*1.47f)*hairGuard;
+    out=mix(out,repair,heal);
     // Compare both sides of a dark groove with its low-frequency surround.
     // Transfer luminance at two radii, retaining the original fine texture.
-    float3 ambient=blur(tile,coord,r*6.8f);
     float broad=Y(ambient);
     float trough=clamp(coarse-Y(fine),0.f,.13f);
     float valleyDepth=clamp(.64f*broad+.36f*coarse-Y(mid),0.f,.17f);
@@ -379,8 +785,7 @@ kernel void develop(device const float4* source[[buffer(0)]],device float4* dest
     float relief=illumination*a.valley*(.018f+.98f*troughDepth+.42f*shadow);
     float extra=saturate((a.fold-1.f)*2.f);
     float line=regions.z*min(1.f,a.fold)*(trough*.84f+.009f+troughDepth*.52f);
-    float volume=a.plump*(regions.y*.029f+illumination*(.029f+.51f*valleyDepth)+.18f*trough);
-    float correction=(relief+line+volume)*brightGuard;
+    float correction=(relief+line)*brightGuard;
     correction=correction*rsqrt(1.f+sq(correction/.157f))*reliefMask;
     // A wider, low-frequency lift above 100 avoids reversing the contrast
     // across the fine crease. Sample the adjacent cheek along its normal.
@@ -399,14 +804,7 @@ kernel void develop(device const float4* source[[buffer(0)]],device float4* dest
     if(a.unify>0.f && skin>.0001f){
         // Keep the broad lighting gradient. Reduce smaller red/yellow patches
         // and compress uneven local brightness without smoothing fine detail.
-        float2 origin=float2(f.ox,f.oy)-.5f;
-        float lod=log2(max(1.f,4.1f*r));
-        constant P *L=f.landmarks;
-        float4 ca=complexion(tile,((L[50]+L[205])*.5f-origin)/size,lod);
-        float4 cb=complexion(tile,((L[280]+L[425])*.5f-origin)/size,lod);
-        ca*=smoothstep(.065f,.26f,f.cheekL);
-        cb*=smoothstep(.065f,.26f,f.cheekR);
-        float4 sampleSum=ca+cb;
+        float4 sampleSum=complexion(f,0)+complexion(f,1);
         float3 ref=sampleSum.rgb/max(.01f,sampleSum.w);
         float flat=1.f-smoothstep(.043f,.162f,symmetry);
         float guard=flat*exp(-sq((coarse-l)/.103f));
@@ -443,6 +841,10 @@ kernel void develop(device const float4* source[[buffer(0)]],device float4* dest
         out+=a.velvet*sq(a.grain)*clean*restore;
     }
     float3 rgb=mix(c,out,saturate(skin*a.amount));
+    // Where both controls target the same mark, avoid repairing it twice.
+    rgb+=toneDelta+flatDelta+yellowDelta+beardDelta;
+    rgb+=neckDelta*(1.f-saturate(skin*heal*a.amount));
+    rgb+=specular*(a.shine*a.amount);
     float3 cast=(ambient-Y(ambient))-(mid-Y(mid));
     rgb+=a.amount*(correction*float3(1.01,1,.99)+clamp(cast,-.047f,.047f)*saturate(correction*6.f)*.81f);
     float lift=a.amount*a.milk*matte;
@@ -465,9 +867,15 @@ kernel void develop(device const float4* source[[buffer(0)]],device float4* dest
         float3 color=a.lip>0.f?pigmentColor*saturation:-.57f*(mid-Y(mid));
         rgb+=a.amount*lipMask*abs(a.lip)*color;
     }
+    if(a.textureBoost>0.f){
+        float crease=max(front*a.forehead,regions.z*a.fold);
+        float detail=skinDetail(high,band,symmetry,coarse-l,skin,neck,
+            length(neckDelta),max(neckPatch,max(heal,score*.75f)),crease);
+        rgb+=a.amount*a.textureBoost*detail;
+    }
     // Keep the extended range where the user has not requested a change.
     rgb=c+clamp(rgb-c,-max(c,0.f),max(1.f-c,0.f));
-    dest[di]=float4(rgb,pix.a);
+    dest[di]=float4(mix(c,rgb,allow),pix.a);
 }
 kernel void points(device float4* out[[buffer(0)]],constant Layout& f[[buffer(1)]],uint2 id[[thread_position_in_grid]]){
     // One thread per landmark, same color on overlap.

@@ -6,8 +6,8 @@
 using namespace OFX;
 namespace {
 using namespace luma;
-constexpr char title[]="映颜 Luma Motion 1.4.1";
-constexpr char domain[]="studio.lumaportrait.resolve.motion141";
+constexpr char title[]="映颜 Luma Motion 1.4.9";
+constexpr char domain[]="studio.lumaportrait.resolve.motion149";
 std::string resources(){
     Dl_info info{};
     if(!dladdr((void*)&resources,&info))throw std::runtime_error("Missing OFX binary path");
@@ -74,8 +74,23 @@ public:
     }
     void changedParam(const InstanceChangedArgs& args,const std::string& key) override {
         if(args.reason!=eChangeUserEdit)return;
+        for(int n=0;n<3;n++)if(key=="finish"+std::to_string(n)){
+            const auto values=portraitFinish(n);
+            beginEditBlock(finishNames[n]);
+            try{
+                for(size_t i=0;i<std::size(controls);++i){
+                    const auto& s=controls[i];
+                    if(s.section==1)d[i]->setValue(std::round(100.*(values.*s.field)));
+                }
+                status->setValue(std::string("已应用 ")+finishNames[n]+"，可微调肌肤与光影");
+            }catch(...){endEditBlock();throw;}
+            endEditBlock();
+            return;
+        }
         if(key=="clearAdjustments"){
             Style empty;empty.k.amount=1;empty.k.grain=.7;
+            empty.k.neckSpot=0;
+            empty.k.feather=Options{}.k.feather;
             applyStyle(empty,true);
             status->setValue("已清除修饰，保留已存风格");
             return;
@@ -110,7 +125,11 @@ public:
         Options o=read(a.time);
         if(o.view>1)return false;
         bool active=false;
-        for(auto &s:controls) if(s.section>0&&s.section!=4&&s.field!=&Knobs::grain&&s.field!=&Knobs::lipWarmth&&o.k.*s.field!=0)active=true;
+        for(auto &s:controls){
+            if(s.section==0||s.section==4||s.field==&Knobs::feather||
+               s.field==&Knobs::grain||s.field==&Knobs::lipWarmth)continue;
+            if(o.k.*s.field!=0){active=true;break;}
+        }
         if(o.k.amount>0&&active)return false;
         source=in;t=a.time;return true;
     }
@@ -154,7 +173,7 @@ public:
     PortraitFactory():PluginFactoryHelper<PortraitFactory>(domain,1,4){}
     void describe(ImageEffectDescriptor& desc) override{
         desc.setLabels(title,title,title);desc.setPluginGrouping("Luma Studio");
-        desc.setPluginDescription("映颜 Motion · 自定义风格、前发拉伸、自然颊色与唇色。请在显示色彩空间下使用。");
+        desc.setPluginDescription("映颜 Motion · 三档口播质感、面部平整度、肤色去黄、胡青淡化、动态稳定与脸颈肤色衔接。请在显示色彩空间下使用。");
         desc.addSupportedContext(eContextFilter);desc.addSupportedContext(eContextGeneral);
         desc.addSupportedBitDepth(eBitDepthFloat);desc.setRenderThreadSafety(eRenderInstanceSafe);
         desc.setHostFrameThreading(false);desc.setSupportsMultiResolution(false);desc.setSupportsTiles(false);
@@ -179,13 +198,15 @@ public:
             p->setIncrement(1);p->setDefault(value);p->setDigits(0);if(*hint)p->setHint(hint);add(p,label,parent);
         };
         dial("mix","总强度",0,100,nullptr,"同步控制脸型、五官、修肤效果。");
-        choose("monitor","查看",0,{"成片","左原右修","修肤范围","478 点定位","美白范围","鼻翼填光范围","抬头纹范围","颊色范围","唇色范围","法令纹范围","头发移动范围"});
+        choose("monitor","查看",0,{"成片","左原右修","修肤范围","478 点定位","美白范围","鼻翼填光范围","抬头纹范围","颊色范围","唇色范围","法令纹范围","头发移动范围","祛痘范围（含颈部）","油光识别","颈部祛痘实际修复","脸颈肤色衔接范围","面部平整度（青提橙压）","肤色去黄范围","胡青淡化范围"});
         choose("subject","处理对象",0,{"最大人脸","多人（最多三人）","画面最左","画面最右"});
         choose("grade","处理质量",Options{}.quality,{"实时优先 · 单人跟踪","均衡 · 邻帧补位","精细 · 前后两帧"});
         auto presets=desc.defineGroupParam("styles");presets->setOpen(true);add(presets,"一键风格");
         auto button=[&](std::string id,std::string label,const char* hint,GroupParamDescriptor* group){
             auto btn=desc.definePushButtonParam(id);btn->setHint(hint);add(btn,label.c_str(),group);
         };
+        for(int n=0;n<3;n++)
+            button("finish"+std::to_string(n),finishNames[n],"重设肌肤与光影，保留总强度、脸型、五官、动态稳定和自存风格。",presets);
         for(int n=0;n<slotCount;n++)
             button("applyStyle"+std::to_string(n),defaultName(n),"点击应用已存风格。空位只选中保存位置，保留当前参数。",presets);
         button("clearAdjustments","清除修饰","清除本片段的修饰，已保存的风格不受影响。",presets);
@@ -208,7 +229,7 @@ public:
         for(int n=1;n<=4;n++){
             auto group=desc.defineGroupParam("panel"+std::to_string(n));group->setOpen(n==1);add(group,labels[n]);
             for(auto s:controls)if(s.section==n)dial(s.id,s.name,s.min,std::round(100*(initial.k.*s.field)),group,s.hint,s.max);
-            if(n==4)dial("steady","动态稳定",0,62,group,"连续播放时跟踪转头和短暂漏检。设为 0 关闭跨帧跟踪，保留单帧侧脸保护。");
+            if(n==4)dial("steady","动态稳定",0,62,group,"稳定面部轮廓和两颊参考肤色，转头或光照变化时减弱平滑。设为 0 关闭跨帧跟踪，保留单帧侧脸保护。");
         }
     }
     ImageEffect *createInstance(OfxImageEffectHandle h,ContextEnum) override {return new PortraitFX(h);}

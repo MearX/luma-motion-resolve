@@ -88,6 +88,7 @@ static uint64_t signature(const float* data,int passes,int w,int h){
 static Layout layout(const Mesh&m,int w,int h,int ip,int op,const Options& opt){
     Layout f{}; f.w=w;f.h=h;f.srcPitch=ip;f.dstPitch=op;f.view=opt.view;f.detail=opt.quality;f.a=opt.k;
     memcpy(f.landmarks,m.p,sizeof(m.p));f.span=span(m);f.across=plane(m);
+    for(int j=0;j<2;j++)for(int c=0;c<4;c++)f.cheekTone[j][c]=m.cheekTone[j][c];
     f.center=anchor(m);
     f.turn=m.turn;f.yaw=m.yaw;f.pitch=m.tilt;f.tracking=m.detail;
     f.angleFactor=(1.f-.42f*m.turn)*(1.f-.45f*m.tilt);
@@ -97,9 +98,18 @@ static Layout layout(const Mesh&m,int w,int h,int ip,int op,const Options& opt){
     f.cheekR=std::clamp(simd_dot(m.p[454]-m.p[327],axis)/f.span,.025f,.95f);
     // A projected 3D contour can fold back onto itself beyond a three-quarter view.
     // Take its external envelope so a hidden cheek cannot cut holes in the visible face.
+    // Fit only the mask. Keep the mesh used by reshaping, tracking and
+    // expression controls untouched. A propagated frame has no fresh edge.
+    f.chinTrust=m.missed?0.f:m.chinTrust;
+    P down=spin(axis);
+    float offset=simd_dot(m.chinEdge-m.p[152],down)/f.span;
+    float shift=f.chinTrust*std::clamp(offset,-.11f,.11f)*f.span;
     P rim[44];int n=0;
-    for(int k:{10,338,297,332,284,251,389,356,454,323,361,288,397,365,379,378,400,377,152,148,176,149,150,136,172,58,132,93,234,127,162,21,54,103,67,109,1,4,61,291,0,17,33,263})
-        rim[n++]=m.p[k];
+    for(int k:{10,338,297,332,284,251,389,356,454,323,361,288,397,365,379,378,400,377,152,148,176,149,150,136,172,58,132,93,234,127,162,21,54,103,67,109,1,4,61,291,0,17,33,263}){
+        P d=(m.p[k]-m.p[152])/f.span;
+        float chin=(1-ramp(.12f,.39f,fabsf(simd_dot(d,axis))))*ramp(-.19f,-.055f,simd_dot(d,down));
+        rim[n++]=m.p[k]+down*(shift*chin);
+    }
     std::sort(rim,rim+n,[](P a,P b){return a.x==b.x?a.y<b.y:a.x<b.x;});
     auto push=[&](P pt,int first){
         while(f.count>=first+2){
@@ -121,7 +131,8 @@ static Layout layout(const Mesh&m,int w,int h,int ip,int op,const Options& opt){
     f.a.nose*=fine;f.a.hair*=fine;f.a.tip*=fine;f.a.curve*=fine;
     float diffuse=.64f+.36f*fine;
     f.a.velvet*=diffuse;f.a.spot*=fine;f.a.unify*=diffuse;f.a.milk*=.88f+.12f*fine;
-    f.a.valley*=fine;f.a.flush*=fine;f.a.plump*=fine;f.a.fold*=fine;f.a.forehead*=fine;
+    f.a.valley*=fine;f.a.flush*=fine;f.a.evenness*=diffuse;f.a.deYellow*=diffuse;f.a.beard*=fine;f.a.fold*=fine;f.a.forehead*=fine;
+    f.a.shine*=fine;f.a.neckSpot*=fine;f.a.textureBoost*=fine;f.a.neckBlend*=fine;
     f.a.browInk*=fine;f.a.glint*=fine;f.a.lip*=fine;
     P lo=m.p[0],hi=lo;
     for(auto p:m.p){lo=simd_min(lo,p);hi=simd_max(hi,p);}
@@ -230,18 +241,30 @@ Result Portrait::render(void* queue,void* src,void* dst,int w,int h,int ip,int o
                         Cmd copy=[q commandBuffer];copySource(copy);finish(copy,false);
                     }
                     if(!impl->nets->solve(crop,win,m))return false;
-                    pose(m);return true;
+                    pose(m);measureChin(m,win,crop);measureCheeks(m,win,crop);return true;
+                };
+                auto verifyChin=[&](Mesh& m){
+                    float risk=chinRisk(m);
+                    if(risk<.1f)return;
+                    Window tight=trackingWindow(m);
+                    tight.axis*=.92f;
+                    Mesh retry;
+                    if(!solve(tight,retry)||retry.confidence<.84f||matchCost(m,retry)>.25f)return;
+                    // Only accept an improvement which agrees on eyes and nose.
+                    for(int i:{33,263,1})
+                        if(simd_distance(m.p[i],retry.p[i])>.043f*span(m))return;
+                    if(chinRisk(retry)+.075f<risk)m=retry;
                 };
                 std::array<bool,3> matched{};
                 if(single){
                     const Mesh &last=*single;
-                    const P x=plane(last);
+                    Window tracked=trackingWindow(last);
                     const float width=span(last);
-                    P center=anchor(last)+x*(.12f*width*last.yaw);
-                    float size=std::max(1.76f*width,1.41f*simd_distance(last.p[10],last.p[152]));
+                    P center=tracked.center;
                     Mesh current;
                     bool same=windows.empty()||simd_distance(windows.front().center,center)<.46f*width;
-                    if(same&&solve({center,x*size},current)&&current.confidence>.80f&&matchCost(current,last)<.30f){
+                    if(same&&solve(tracked,current)&&current.confidence>.80f&&matchCost(current,last)<.30f){
+                        verifyChin(current);
                         stabilize(current,last,cfg.steady);
                         matched[0]=true;
                         meshes.push_back(current);
@@ -262,6 +285,16 @@ Result Portrait::render(void* queue,void* src,void* dst,int w,int h,int ip,int o
                         Window retry{win.center+spin(win.axis)*.048f,win.axis*.88f};
                         if(!solve(retry,m))continue;
                     }
+                    // Recenter detector boxes the same way as the continuous path.
+                    // This also works on seeks and when the host renders out of order.
+                    if(m.turn<.45f && m.tilt<.50f){
+                        Mesh refined;
+                        if(solve(trackingWindow(m),refined) && refined.confidence>.82f &&
+                           matchCost(m,refined)<.24f &&
+                           simd_distance(m.p[168],refined.p[168])<.09f*span(m))
+                            m=refined;
+                    }
+                    verifyChin(m);
                     int idx=-1;float best=.64f;
                     if(prev)for(size_t j=0;j<prev->meshes.size();++j){
                         if(matched[j])continue;
@@ -313,10 +346,11 @@ Result Portrait::render(void* queue,void* src,void* dst,int w,int h,int ip,int o
                     bool nearby=false;
                     for(auto &m:meshes)nearby|=simd_distance(anchor(m),middle)<.62f*span(last);
                     if(nearby)continue;
-                    float size=std::max(1.76f*span(last),1.41f*simd_distance(last.p[10],last.p[152]));
+                    Window seed=trackingWindow(last);
+                    seed.center+=step;
                     Mesh m;
-                    P seed=middle+plane(last)*(.12f*span(last)*last.yaw);
-                    if((last.missed<6||!verified||last.missed%4==0)&&solve({seed,plane(last)*size},m)&&matchCost(m,last)<.46f){
+                    if((last.missed<6||!verified||last.missed%4==0)&&solve(seed,m)&&matchCost(m,last)<.46f){
+                        verifyChin(m);
                         stabilize(m,last,cfg.steady);
                     }else{
                         if(!reliable||cost>(last.missed<2?25.8f:20.f))continue;
@@ -390,7 +424,7 @@ Result Portrait::render(void* queue,void* src,void* dst,int w,int h,int ip,int o
         result.detected=(int)meshes.size();
         Cmd cb=[q commandBuffer];
         if(!copied)copySource(cb);
-        for(auto &m:meshes){
+        for(auto& m:meshes){
             auto f=layout(m,w,h,ip,op,cfg);
             if(f.rw<3||f.rh<3)continue;
             result.center=f.center;result.span=f.span;result.yaw=f.yaw;result.tilt=m.tilt;

@@ -11,5 +11,5 @@ int main(int argc,char**argv){
  if(!n||!get||n()!=1)return 3;
  OfxPlugin* fx=get(0);if(!fx||!fx->setHost||!fx->mainEntry)return 4;
  printf("%s %d.%d %s\n",fx->pluginIdentifier,fx->pluginVersionMajor,fx->pluginVersionMinor,fx->pluginApi);
- return strcmp(fx->pluginIdentifier,"studio.lumaportrait.resolve.motion141")!=0;
+ return strcmp(fx->pluginIdentifier,"studio.lumaportrait.resolve.motion149")!=0;
 }

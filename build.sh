@@ -21,7 +21,7 @@ for src in Portrait.mm Styles.mm; do
   clang++ "${flags[@]}" -fobjc-arc -c "$src" -o "$work/${src%.mm}.o"
 done
 for pid in "${pids[@]}"; do wait "$pid"; done
-bundle="$work/LumaMotion141.ofx.bundle"
+bundle="$work/LumaMotion149.ofx.bundle"
 root="$bundle/Contents"
 mkdir -p "$root"/{MacOS,Resources,Frameworks}
 cp Info.plist "$root/"
@@ -31,11 +31,11 @@ lib=libonnxruntime.1.22.0.dylib
 cp "$work/runtime/lib/$lib" "$root/Frameworks/LumaORT.dylib"
 install_name_tool -id '@loader_path/../Frameworks/LumaORT.dylib' "$root/Frameworks/LumaORT.dylib"
 codesign -fs - "$root/Frameworks/LumaORT.dylib"
-bin="$root/MacOS/LumaMotion141.ofx"
+bin="$root/MacOS/LumaMotion149.ofx"
 clang++ -bundle "$work"/{Mesh,Portrait,Plugin,Styles,ofxs*}.o -arch arm64 -mmacosx-version-min=14.0 "-L$work/runtime/lib" -lonnxruntime -framework Metal -framework Foundation -framework CoreGraphics -framework ImageIO -framework AVFoundation -framework CoreMedia -framework CoreVideo -Wl,-headerpad_max_install_names -o "$bin"
 install_name_tool -change "@rpath/$lib" '@loader_path/../Frameworks/LumaORT.dylib' "$bin"
 codesign -fs - "$bundle"
 codesign --verify --deep --strict "$bundle"
 clang++ "${flags[@]}" Probe.cpp -o "$work/probe"
 "$work/probe" "$bin"
-ditto -c -k --keepParent "$bundle" dist/LumaMotion-1.4.1-mac-arm64.zip
+ditto -c -k --keepParent "$bundle" dist/LumaMotion-1.4.9-mac-arm64.zip
